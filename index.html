@@ -441,8 +441,11 @@
   Minor cartouches fade in as you zoom, like leaning closer to the sheet. Coastlines are re-cut in the ink's character —
   bays and coves along every drawn edge, cloud/flower island outlines, small
   islets where the sheet scatters them — with paired river lines and mountain
-  hatching where the sheet shows them, and collision follows the re-cut coast
-  exactly. The re-cutting is procedural [invention], not vertices lifted from
+  hatching where the sheet shows them. The drawn coast is smoothed and
+  feathered with an ink wash for the cutter's character — long inland cut
+  edges bow into a hand-drawn curve instead of ruling straight — while the
+  sailing boundary underneath stays the original polygon, so no dock or
+  channel moves. The re-cutting is procedural [invention], not vertices lifted from
   the sheet, because the playable world rearranges Hōtan's spacing; the
   overlay below shows where the two part company. <span class="tag">[invention]</span> Label spacing follows the
   playable compression below; relative order is the sheet's. Use
@@ -505,10 +508,12 @@
   close at any threshold tried and whose interiors leak into the sea
   paper, resisting segmentation; their outlines were hand-traced from
   the ink and snapped to ink pixels instead of extracted. 990 traced
-  vertices in all, collision following them exactly, no dock moved.
+  vertices in all; the sailing boundary follows them exactly and no dock
+  moved, though the drawn edge is smoothed over them (above).
   <span class="tag">[invention]</span> Each traced coast is mapped
-  through its region's playable-compression box, with straight inland
-  cut edges where the continent continues. Honestly still re-cut, not
+  through its region's playable-compression box; where the continent
+  continues past the playable cut, the drawn edge now curves and feathers
+  into the paper instead of ruling straight. Honestly still re-cut, not
   traced: the small islands and the west strip. Rivers and hatching remain the
   round-one sheet-position linework; round three did not re-extract
   them.<br><br>
@@ -1098,7 +1103,9 @@ function registerLandPolygon(pts,height){
     if(p.x<minX)minX=p.x; if(p.x>maxX)maxX=p.x;
     if(p.z<minZ)minZ=p.z; if(p.z>maxZ)maxZ=p.z;
   });
-  landPolygons.push({pts:pts,minX:minX,maxX:maxX,minZ:minZ,maxZ:maxZ,height:height||0});
+  var poly={pts:pts,minX:minX,maxX:maxX,minZ:minZ,maxZ:maxZ,height:height||0};
+  landPolygons.push(poly);
+  return poly;
 }
 function addObstaclePolygon(pts){ registerLandPolygon(pts); }
 function blobPoints(cx,cz,rx,rz,lobes,seed,wobble){
@@ -1151,35 +1158,126 @@ function traceCoast(pts){
 var COAST_VERTICES=0;
 var foamMat=new THREE.LineBasicMaterial({color:0x241c12,transparent:true,opacity:0.30});
 var contourMat=new THREE.LineBasicMaterial({color:0x241c12,transparent:true,opacity:0.34});
+/* Hand-drawn coast, visual only. The registered polygon above stays
+   the collision/sailing boundary untouched; what is drawn is a
+   smoothed copy: long straight inland clip edges (where a continent
+   was cut for play) bow gently inward in a slow wander so no ruler
+   line survives, then Chaikin corner-cutting rounds every vertex
+   into a cutter's curve. Displacement is inward-only, so the drawn
+   coast never steals water the boat is allowed to sail. */
+function visualCoast(pts){
+  var area=0,i,a,b;
+  for(i=0;i<pts.length;i++){a=pts[i];b=pts[(i+1)%pts.length];area+=a.x*b.z-b.x*a.z;}
+  var wind=area>0?1:-1; /* inward normal = wind * (-dz,dx)/len */
+  var bowed=[];
+  for(i=0;i<pts.length;i++){
+    a=pts[i]; b=pts[(i+1)%pts.length]; bowed.push(a);
+    var dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz);
+    if(len<3.5)continue;
+    var steps=Math.ceil(len/3.2);
+    var amp=len>7?Math.min(1.15,0.4+(len-7)*0.06):(len-3.5)*0.045;
+    var lobes=Math.max(1,Math.round(len/15));
+    var phase=coastHash(a.x*3.7+b.z*5.1)*6.28;
+    var nx=wind*(-dz/len),nz=wind*(dx/len);
+    for(var s=1;s<steps;s++){
+      var t=s/steps, env=Math.pow(Math.sin(t*Math.PI),0.6);
+      var d=amp*env*(0.55+0.45*Math.sin(t*Math.PI*2*lobes+phase));
+      bowed.push({x:a.x+dx*t+nx*d,z:a.z+dz*t+nz*d});
+    }
+  }
+  var cur=bowed, iters=cur.length>150?1:2;
+  for(var it=0;it<iters;it++){
+    var nxt=[];
+    for(i=0;i<cur.length;i++){
+      a=cur[i]; b=cur[(i+1)%cur.length];
+      var ex=b.x-a.x,ez=b.z-a.z,el=Math.hypot(ex,ez)||1;
+      var cut=Math.min(0.22*el,0.55)/el;
+      nxt.push({x:a.x+ex*cut,z:a.z+ez*cut});
+      nxt.push({x:b.x-ex*cut,z:b.z-ez*cut});
+    }
+    cur=nxt;
+  }
+  /* decimate to a hand spacing so big coasts stay light */
+  var out=[];
+  for(i=0;i<cur.length;i++){
+    if(!out.length||Math.hypot(cur[i].x-out[out.length-1].x,cur[i].z-out[out.length-1].z)>0.15)
+      out.push(cur[i]);
+  }
+  return out.length>2?out:cur;
+}
+/* Ink wash feathering the coast into the paper: one vertex-alpha
+   ribbon per landmass (dark at the ink line, fading out over the sea
+   paper and in over the land), all sharing one material so the static
+   merger folds them into a single draw call. No shader blur. */
+var coastWashMat=new THREE.MeshBasicMaterial({vertexColors:true,transparent:true,
+  depthWrite:false,side:THREE.DoubleSide,
+  polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2});
+function coastWash(pts,height,span){
+  var area=0,i,a,b;
+  for(i=0;i<pts.length;i++){a=pts[i];b=pts[(i+1)%pts.length];area+=a.x*b.z-b.x*a.z;}
+  var wind=area>0?1:-1, w=Math.max(0.35,Math.min(1,span/4));
+  var pos=[],col=[],nor=[],uv=[],idx=[];
+  var ink=[0.14,0.11,0.07];
+  for(i=0;i<pts.length;i++){
+    var p=pts[i],pr=pts[(i+pts.length-1)%pts.length],nx2=pts[(i+1)%pts.length];
+    var e1x=p.x-pr.x,e1z=p.z-pr.z,l1=Math.hypot(e1x,e1z)||1;
+    var e2x=nx2.x-p.x,e2z=nx2.z-p.z,l2=Math.hypot(e2x,e2z)||1;
+    var mx=wind*(-e1z/l1-e2z/l2),mz=wind*(e1x/l1+e2x/l2);
+    var ml=Math.hypot(mx,mz)||1; mx/=ml; mz/=ml;
+    /* rows: landward fade, ink line, seaward fade into the paper */
+    var rows=[[0.55*w,height+0.20,0.13],[0.02,height+0.19,0.24],[-0.95*w,0.10,0]];
+    for(var r=0;r<3;r++){
+      pos.push(p.x+mx*rows[r][0],rows[r][1],p.z+mz*rows[r][0]);
+      col.push(ink[0],ink[1],ink[2],rows[r][2]);
+      nor.push(0,1,0); uv.push(0,r/2);
+    }
+    var j=(i+1)%pts.length;
+    for(var q=0;q<2;q++){
+      idx.push(i*3+q,j*3+q,i*3+q+1, j*3+q,j*3+q+1,i*3+q+1);
+    }
+  }
+  var geo=new THREE.BufferGeometry();
+  geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  geo.setAttribute('color',new THREE.Float32BufferAttribute(col,4));
+  geo.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));
+  geo.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
+  geo.setIndex(idx);
+  var mesh=new THREE.Mesh(geo,coastWashMat);
+  mesh.renderOrder=1; scene.add(mesh);
+}
 function landFromPoints(pts,height,color,exact){
   if(!exact)pts=traceCoast(pts);
   COAST_VERTICES+=pts.length;
-  registerLandPolygon(pts,height);
+  var poly=registerLandPolygon(pts,height);
+  var vpts=visualCoast(pts);
+  poly.visualPts=vpts;
   var shape=new THREE.Shape();
-  pts.forEach(function(p,i){ if(i===0)shape.moveTo(p.x,-p.z); else shape.lineTo(p.x,-p.z); });
+  vpts.forEach(function(p,i){ if(i===0)shape.moveTo(p.x,-p.z); else shape.lineTo(p.x,-p.z); });
   shape.closePath();
-  var geo=new THREE.ExtrudeGeometry(shape,{depth:height,bevelEnabled:true,bevelThickness:0.14,bevelSize:0.22,bevelSegments:1});
+  var geo=new THREE.ExtrudeGeometry(shape,{depth:height,bevelEnabled:true,bevelThickness:0.14,bevelSize:0.18,bevelSegments:1});
   var topColor=(color==null?LAND:color);
   var sideColor=new THREE.Color(topColor).multiplyScalar(0.86).lerp(new THREE.Color(0x241c12),0.16);
   var mesh=new THREE.Mesh(geo,[flatMat(topColor),flatMat(sideColor.getHex())]);
   mesh.rotation.x=-Math.PI/2; mesh.position.y=0.02;
   mesh.castShadow=true; mesh.receiveShadow=true; scene.add(mesh);
-  /* ink coastline: a flattened tube so the stroke has the sheet's weight */
-  var coastPts=pts.map(function(p){return new THREE.Vector3(p.x,height+0.17,p.z);});
+  /* ink coastline: a flattened tube so the stroke has the sheet's weight,
+     following the smoothed visual coast, with the wash feather under it */
+  var coastPts=vpts.map(function(p){return new THREE.Vector3(p.x,height+0.17,p.z);});
   var coastPath=new THREE.CurvePath();
   for(var ci2=0;ci2<coastPts.length;ci2++){
     coastPath.add(new THREE.LineCurve3(coastPts[ci2],coastPts[(ci2+1)%coastPts.length]));
   }
   var coast=new THREE.Mesh(
-    new THREE.TubeGeometry(coastPath,Math.min(560,Math.max(56,pts.length*3)),0.05,5,true),
+    new THREE.TubeGeometry(coastPath,Math.min(1000,Math.max(56,vpts.length*2)),0.05,5,true),
     new THREE.MeshBasicMaterial({color:INK}));
   coast.scale.y=0.55; coast.position.y=(height+0.17)*0.45;
   scene.add(coast);
   /* foam kiss at the waterline + ink contour rings, like a coloured sheet */
   var cx=0,cz=0; pts.forEach(function(p){cx+=p.x;cz+=p.z;}); cx/=pts.length; cz/=pts.length;
   var span=0; pts.forEach(function(p){span=Math.max(span,Math.hypot(p.x-cx,p.z-cz));});
+  coastWash(vpts,height,span);
   function ring(scale,y,material){
-    var rp=pts.map(function(p){return new THREE.Vector3(cx+(p.x-cx)*scale,y,cz+(p.z-cz)*scale);});
+    var rp=vpts.map(function(p){return new THREE.Vector3(cx+(p.x-cx)*scale,y,cz+(p.z-cz)*scale);});
     rp.push(rp[0].clone());
     scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(rp),material));
   }
@@ -3104,12 +3202,14 @@ LANDMARKS.forEach(function(lm,li){
     mtn.position.set(mx,0.7+mh/2,mz); mtn.rotation.y=mrnd()*3;
     mtn.castShadow=true; mtn.receiveShadow=true; scene.add(mtn);
     var wire=new THREE.Mesh(mtn.geometry,
-      new THREE.MeshBasicMaterial({color:INK,wireframe:true,transparent:true,opacity:0.34}));
-    wire.position.copy(mtn.position); wire.rotation.copy(mtn.rotation); scene.add(wire);
-    /* snow cap */
-    var cap=new THREE.Mesh(new THREE.ConeGeometry(0.55,mh*0.34,7),
+      new THREE.MeshBasicMaterial({color:INK,wireframe:true,transparent:true,opacity:0.34,depthWrite:false}));
+    wire.position.copy(mtn.position); wire.rotation.copy(mtn.rotation);
+    wire.scale.set(1.03,1.02,1.03); /* proud of the faces: no z-fighting flash */
+    scene.add(wire);
+    /* snow cap, sitting proud of the peak surface, never coplanar */
+    var cap=new THREE.Mesh(new THREE.ConeGeometry(0.62,mh*0.34,7),
       new THREE.MeshStandardMaterial({color:0xfdf8ea,roughness:1,flatShading:true}));
-    cap.position.set(mx,0.7+mh-mh*0.17,mz); cap.rotation.y=mtn.rotation.y; scene.add(cap);
+    cap.position.set(mx,0.73+mh-mh*0.17,mz); cap.rotation.y=mtn.rotation.y; scene.add(cap);
   }
   /* four animal-headed river mouths [scholarship: Xuanzang via Hōtan],
      ink sculptures on stone plinths at the shore, facing outward */
@@ -4440,8 +4540,10 @@ function updateBoatEdge(){
         cone.castShadow=false; cone.receiveShadow=true;
         scene.add(cone); peakCount++;
         if(style==='snow'){
-          var cap=new THREE.Mesh(new THREE.ConeGeometry(pr*0.42,ph*0.42,7),capMat);
-          cap.position.set(jx,0.55+ph-ph*0.21,jz);
+          /* cap wider and lifted a touch: at pr*0.42 its slope was
+             exactly coplanar with the peak's and the two z-fought */
+          var cap=new THREE.Mesh(new THREE.ConeGeometry(pr*0.455,ph*0.42,7),capMat);
+          cap.position.set(jx,0.565+ph-ph*0.21,jz);
           cap.rotation.y=cone.rotation.y; cap.castShadow=false;
           scene.add(cap);
         }
@@ -5423,8 +5525,11 @@ var atmosphere={clouds:[],birds:[],mists:[],motes:null,moteBase:null,wakePool:[]
       var poly=landPolys[Math.floor(srnd()*landPolys.length)];
       var x=poly.minX+srnd()*(poly.maxX-poly.minX);
       var z=poly.minZ+srnd()*(poly.maxZ-poly.minZ);
-      if(!pip(x,z,poly.pts))continue;
-      if(edgeDist(x,z,poly.pts)<minEdge)continue;
+      /* scatter inside the drawn coast, not the collision polygon,
+         so no hill or tree stands on paper where the coast bowed in */
+      var vpts=poly.visualPts||poly.pts;
+      if(!pip(x,z,vpts))continue;
+      if(edgeDist(x,z,vpts)<minEdge)continue;
       if(!clearOfTowns(x,z))continue;
       return {x:x,z:z,h:poly.height||0.55};
     }
@@ -5447,11 +5552,17 @@ var atmosphere={clouds:[],birds:[],mists:[],motes:null,moteBase:null,wakePool:[]
     placed++;
   }
   hills.count=placed; hills.castShadow=true; hills.receiveShadow=true; scene.add(hills);
+  /* The ink wireframe must sit proud of the cone faces, never on them:
+     identical geometry at identical depth z-fights, so the radial ink
+     lines flashed on and off as the camera swayed — the "refreshing
+     behind" flicker. Scale each wire instance a few percent larger
+     (polygonOffset cannot help: wireframe renders as lines, and the
+     offset only applies to filled polygons) and stop it writing depth. */
   var hillsWire=new THREE.InstancedMesh(hills.geometry,
-    new THREE.MeshBasicMaterial({color:INK,wireframe:true,transparent:true,opacity:0.30}),placed);
-  var tmpM=new THREE.Matrix4();
-  for(var hwi=0;hwi<placed;hwi++){hills.getMatrixAt(hwi,tmpM);hillsWire.setMatrixAt(hwi,tmpM);}
-  scene.add(hillsWire);
+    new THREE.MeshBasicMaterial({color:INK,wireframe:true,transparent:true,opacity:0.30,depthWrite:false}),placed);
+  var tmpM=new THREE.Matrix4(), wireGrow=new THREE.Matrix4().makeScale(1.045,1.03,1.045);
+  for(var hwi=0;hwi<placed;hwi++){hills.getMatrixAt(hwi,tmpM);tmpM.multiply(wireGrow);hillsWire.setMatrixAt(hwi,tmpM);}
+  hillsWire.renderOrder=2; scene.add(hillsWire);
 
   var TREES=700;
   var canopies=new THREE.InstancedMesh(new THREE.SphereGeometry(0.42,8,6),new THREE.MeshStandardMaterial({color:0xffffff,roughness:1,flatShading:true}),TREES);
@@ -5474,8 +5585,12 @@ var atmosphere={clouds:[],birds:[],mists:[],motes:null,moteBase:null,wakePool:[]
 
   /* hand-coloured field patches on the land */
   var PATCHES=460;
+  /* depthWrite off + polygonOffset: overlapping patches share one
+     height, and with depth writing on their overlaps z-fought and
+     shimmered behind the cones; as decals they must not write depth */
   var patches=new THREE.InstancedMesh(new THREE.CircleGeometry(1,9),
-    new THREE.MeshStandardMaterial({roughness:1,transparent:true,opacity:0.16}),PATCHES);
+    new THREE.MeshStandardMaterial({roughness:1,transparent:true,opacity:0.16,
+      depthWrite:false,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}),PATCHES);
   var patchPalette=[0xcabfa2,0xb8ab8d,0xd8c9a3,0xa99a7c,0xc0b294];
   placed=0;
   for(var pi=0;pi<PATCHES;pi++){
@@ -5488,7 +5603,7 @@ var atmosphere={clouds:[],birds:[],mists:[],motes:null,moteBase:null,wakePool:[]
     patches.setColorAt(placed,col.setHex(patchPalette[pi%patchPalette.length]));
     placed++;
   }
-  patches.count=placed; patches.receiveShadow=true; scene.add(patches);
+  patches.count=placed; patches.receiveShadow=true; patches.renderOrder=1; scene.add(patches);
 
   /* ink hatching clusters on the land, like the cutter's mountain shading */
   (function(){
@@ -5641,6 +5756,12 @@ function updateAtmosphere(dt,t){
   animatedBoats.forEach(mark);
   animatedBanners.forEach(function(b){exclude.add(b.mesh);});
   exclude.add(targetMark); exclude.add(sea);
+  /* the Source sheet overlay must stay a live mesh: merging it would
+     detach the mesh setOverlay toggles and leave a copy sharing its
+     material in the scene, so switching the sheet off would set
+     visible=false on a mesh no longer rendered while the copy stayed
+     at slider opacity — the ghost sheet that would not clear */
+  if(overlayMesh)exclude.add(overlayMesh);
   atmosphere.wakePool.forEach(function(r){exclude.add(r);});
   scene.updateMatrixWorld(true);
   var groups={}, order=[], lineGroups={}, lineOrder=[];
@@ -5661,11 +5782,12 @@ function updateAtmosphere(dt,t){
     if(!m.isMeshStandardMaterial&&!m.isMeshBasicMaterial)return;
     var key=m.type+'|'+(m.color?m.color.getHex():'')+'|'+(m.map?m.map.uuid:'')+'|'+
       (m.roughness==null?'':m.roughness)+'|'+!!m.flatShading+'|'+!!m.transparent+'|'+
-      m.opacity+'|'+m.side+'|'+m.depthWrite;
+      m.opacity+'|'+m.side+'|'+m.depthWrite+'|'+!!m.wireframe+'|'+!!m.vertexColors;
     if(!groups[key]){
-      groups[key]={material:m,parts:[],cast:false,receive:false};
+      groups[key]={material:m,parts:[],cast:false,receive:false,renderOrder:0};
       order.push(key);
     }
+    if(obj.renderOrder>groups[key].renderOrder)groups[key].renderOrder=obj.renderOrder;
     var geo=obj.geometry.index?obj.geometry.toNonIndexed():obj.geometry.clone();
     geo.applyMatrix4(obj.matrixWorld);
     groups[key].parts.push(geo);
@@ -5692,14 +5814,18 @@ function updateAtmosphere(dt,t){
   }
   order.forEach(function(key){
     var grp=groups[key];
+    var attrs=grp.parts[0].attributes.color
+      ?['position','normal','uv','color']:['position','normal','uv'];
     if(grp.parts.length<2){
       var single=new THREE.Mesh(grp.parts[0],grp.material);
       single.castShadow=grp.cast; single.receiveShadow=grp.receive;
+      single.renderOrder=grp.renderOrder;
       scene.add(single);
       return;
     }
-    var mesh=new THREE.Mesh(mergeParts(grp.parts,['position','normal','uv']),grp.material);
+    var mesh=new THREE.Mesh(mergeParts(grp.parts,attrs),grp.material);
     mesh.castShadow=grp.cast; mesh.receiveShadow=grp.receive;
+    mesh.renderOrder=grp.renderOrder;
     scene.add(mesh);
   });
   lineOrder.forEach(function(key){
@@ -6166,8 +6292,12 @@ var overlayPct=document.getElementById('overlayPct');
 function setOverlay(on,opacity){
   overlayOn=!!on;
   if(overlayMesh){
+    /* off means fully out of the render: hidden and opacity 0, never
+       left at slider opacity behind the world */
     overlayMesh.visible=overlayOn;
-    if(opacity!=null)overlayMesh.material.opacity=opacity;
+    overlayMesh.material.opacity=overlayOn
+      ?(opacity!=null?opacity:parseInt(overlayRange.value,10)/100)
+      :0;
   }
   overlayBtn.setAttribute('aria-pressed',overlayOn?'true':'false');
   overlayCtl.classList.toggle('show',overlayOn);
@@ -6182,8 +6312,8 @@ overlayBtn.addEventListener('click',function(){
 overlayRange.addEventListener('input',function(){
   var v=parseInt(overlayRange.value,10);
   overlayPct.textContent=v+'%';
-  if(overlayMesh)overlayMesh.material.opacity=v/100;
   if(v>0&&!overlayOn)setOverlay(true,v/100);
+  else if(overlayMesh&&overlayOn)overlayMesh.material.opacity=v/100;
 });
 
 /* optional ambient sound, synthesised in WebAudio, off by default */
